@@ -31,6 +31,8 @@
 package com.truecallersdk
 
 import android.content.Intent
+import android.os.Handler
+import android.os.Looper
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.NonNull
@@ -56,7 +58,6 @@ import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import io.flutter.plugin.common.MethodChannel.MethodCallHandler
 import io.flutter.plugin.common.MethodChannel.Result
-import io.flutter.plugin.common.PluginRegistry
 import java.util.Locale
 
 const val TAG = "TruecallerSdkPlugin"
@@ -78,7 +79,7 @@ const val TC_EVENT_CHANNEL = "tc_event_channel"
 
 /** TruecallerSdkPlugin */
 public class TruecallerSdkPlugin : FlutterPlugin, MethodCallHandler, EventChannel.StreamHandler,
-    ActivityAware, PluginRegistry.ActivityResultListener {
+    ActivityAware {
 
     /** The MethodChannel that will the communication between Flutter and native Android
      * This local reference serves to register the plugin with the Flutter Engine and unregister it
@@ -91,6 +92,9 @@ public class TruecallerSdkPlugin : FlutterPlugin, MethodCallHandler, EventChanne
     private var binding: ActivityPluginBinding? = null
     private var launcher: ActivityResultLauncher<Intent>? = null
     private val gson = Gson()
+    private val mainHandler = Handler(Looper.getMainLooper())
+    @Volatile
+    private var isInitializing = false
 
     override fun onAttachedToEngine(@NonNull flutterPluginBinding: FlutterPlugin.FlutterPluginBinding) {
         onAttachedToEngine(flutterPluginBinding.binaryMessenger)
@@ -106,31 +110,84 @@ public class TruecallerSdkPlugin : FlutterPlugin, MethodCallHandler, EventChanne
     override fun onMethodCall(@NonNull call: MethodCall, @NonNull result: Result) {
         when (call.method) {
             INITIALIZE_SDK -> {
-                getTcSdkOptions(call)?.let { TcSdk.init(it) } ?: result.error(
-                    "UNAVAILABLE",
-                    "Activity not available.",
-                    null
-                )
-            }
+                val options = getTcSdkOptions(call)
+                if (options == null) {
+                    result.error("UNAVAILABLE", "Activity not available.", null)
+                    return
+                }
 
-            IS_OAUTH_FLOW_USABLE -> {
-                result.success(TcSdk.getInstance() != null && TcSdk.getInstance().isOAuthFlowUsable)
-            }
+                val alreadyInitialized = try {
+                    TcSdk.getInstance() != null
+                } catch (_: RuntimeException) {
+                    false
+                }
+                if (alreadyInitialized) {
+                    result.success(null)
+                    return
+                }
 
-            SET_LOCALE -> {
-                call.argument<String>(Constants.LOCALE)?.let {
-                    TcSdk.getInstance().setLocale(Locale(it))
+                synchronized(this) {
+                    if (isInitializing) {
+                        result.error("INIT_IN_PROGRESS", "SDK initialization already in progress.", null)
+                        return
+                    }
+                    isInitializing = true
+                }
+
+                // Move blocking ContentResolver.query() off the main thread
+                Thread {
+                    try {
+                        TcSdk.init(options)
+                        mainHandler.post {
+                            result.success(null)
+                        }
+                    } catch (e: Exception) {
+                        mainHandler.post {
+                            result.error("INIT_FAILED", e.message ?: "Unknown error", null)
+                        }
+                    } finally {
+                        synchronized(this) {
+                            isInitializing = false
+                        }
+                    }
+                }.apply {
+                    name = "tc-sdk-init-thread"
+                    start()
                 }
             }
 
+            IS_OAUTH_FLOW_USABLE -> {
+                val usable = try {
+                    TcSdk.getInstance()?.isOAuthFlowUsable == true
+                } catch (_: RuntimeException) {
+                    false
+                }
+                result.success(usable)
+            }
+
+            SET_LOCALE -> {
+                val instance = TcSdk.getInstance()
+                    ?: return result.error("UNAVAILABLE", "SDK not initialized.", null)
+                call.argument<String>(Constants.LOCALE)?.takeUnless(String::isBlank)?.let { localeTag ->
+                    val locale = Locale.forLanguageTag(localeTag)
+                        .takeIf { it.language.isNotBlank() }
+                        ?: Locale(localeTag)
+                    instance.setLocale(locale)
+                }
+                result.success(null)
+            }
+
             SET_THEME -> {
+                val instance = TcSdk.getInstance()
+                    ?: return result.error("UNAVAILABLE", "SDK not initialized.", null)
                 call.argument<Int>(Constants.THEME)?.let {
                     val theme = when (it) {
                         1 -> OAuthThemeOptions.DARK
                         else -> OAuthThemeOptions.LIGHT
                     }
-                    TcSdk.getInstance().setTheme(theme)
+                    instance.setTheme(theme)
                 }
+                result.success(null)
             }
 
             GENERATE_RANDOM_CODE_VERIFIER -> {
@@ -138,32 +195,46 @@ public class TruecallerSdkPlugin : FlutterPlugin, MethodCallHandler, EventChanne
             }
 
             GENERATE_CODE_CHALLENGE -> {
-                call.argument<String>(Constants.CODE_VERIFIER)?.let {
-                    result.success(CodeVerifierUtil.getCodeChallenge(it))
-                }
+                val codeVerifier = call.argument<String>(Constants.CODE_VERIFIER)
+                    ?: return result.error("Invalid argument", "codeVerifier cannot be null", null)
+                result.success(CodeVerifierUtil.getCodeChallenge(codeVerifier))
             }
 
             SET_CODE_CHALLENGE -> {
+                val instance = TcSdk.getInstance()
+                    ?: return result.error("UNAVAILABLE", "SDK not initialized.", null)
                 call.argument<String>(Constants.CODE_CHALLENGE)?.let {
-                    TcSdk.getInstance().setCodeChallenge(it)
+                    instance.setCodeChallenge(it)
                 }
+                result.success(null)
             }
 
             SET_OAUTH_SCOPES -> {
+                val instance = TcSdk.getInstance()
+                    ?: return result.error("UNAVAILABLE", "SDK not initialized.", null)
                 call.argument<List<String>>(Constants.SCOPES)?.let {
-                    TcSdk.getInstance().setOAuthScopes(it.toTypedArray())
+                    instance.setOAuthScopes(it.toTypedArray())
                 }
+                result.success(null)
             }
 
             SET_OAUTH_STATE -> {
+                val instance = TcSdk.getInstance()
+                    ?: return result.error("UNAVAILABLE", "SDK not initialized.", null)
                 call.argument<String>(Constants.OAUTH_STATE)?.let {
-                    TcSdk.getInstance().setOAuthState(it)
+                    instance.setOAuthState(it)
                 }
+                result.success(null)
             }
 
             GET_AUTHORIZATION_CODE -> {
+                val instance = TcSdk.getInstance()
+                    ?: return result.error("UNAVAILABLE", "SDK not initialized.", null)
                 launcher?.let { launcher ->
-                    activity?.let { TcSdk.getInstance().getAuthorizationCode(it, launcher) }
+                    activity?.let {
+                        instance.getAuthorizationCode(it, launcher)
+                        result.success(null)
+                    }
                         ?: result.error(
                             "UNAVAILABLE",
                             "Activity not available.",
@@ -177,27 +248,34 @@ public class TruecallerSdkPlugin : FlutterPlugin, MethodCallHandler, EventChanne
             }
 
             REQUEST_VERIFICATION -> {
+                val instance = TcSdk.getInstance()
+                    ?: return result.error("UNAVAILABLE", "SDK not initialized.", null)
                 val phoneNumber =
                     call.argument<String>(Constants.PH_NO)?.takeUnless(String::isBlank)
                         ?: return result.error("Invalid phone", "Can't be null or empty", null)
                 val countryISO = call.argument<String>(Constants.COUNTRY_ISO) ?: "IN"
                 activity?.let {
                     try {
-                        TcSdk.getInstance()
-                            .requestVerification(
-                                countryISO,
-                                phoneNumber,
-                                verificationCallback,
-                                it
-                            )
+                        instance.requestVerification(
+                            countryISO,
+                            phoneNumber,
+                            verificationCallback,
+                            it
+                        )
+                        result.success(null)
                     } catch (e: RuntimeException) {
-                        result.error(e.message ?: "UNAVAILABLE", e.message ?: "UNAVAILABLE", null)
+                        result.error(
+                            "REQUEST_VERIFICATION_FAILED",
+                            e.message ?: "Verification request failed",
+                            null
+                        )
                     }
-                }
-                    ?: result.error("UNAVAILABLE", "Activity not available.", null)
+                } ?: result.error("UNAVAILABLE", "Activity not available.", null)
             }
 
             VERIFY_OTP -> {
+                val instance = TcSdk.getInstance()
+                    ?: return result.error("UNAVAILABLE", "SDK not initialized.", null)
                 val firstName =
                     call.argument<String>(Constants.FIRST_NAME)?.takeUnless(String::isBlank)
                         ?: return result.error("Invalid name", "Can't be null or empty", null)
@@ -205,23 +283,20 @@ public class TruecallerSdkPlugin : FlutterPlugin, MethodCallHandler, EventChanne
                 val trueProfile = TrueProfile.Builder(firstName, lastName).build()
                 val otp = call.argument<String>(Constants.OTP)?.takeUnless(String::isBlank)
                     ?: return result.error("Invalid otp", "Can't be null or empty", null)
-                TcSdk.getInstance().verifyOtp(
-                    trueProfile,
-                    otp,
-                    verificationCallback
-                )
+                instance.verifyOtp(trueProfile, otp, verificationCallback)
+                result.success(null)
             }
 
             VERIFY_MISSED_CALL -> {
+                val instance = TcSdk.getInstance()
+                    ?: return result.error("UNAVAILABLE", "SDK not initialized.", null)
                 val firstName =
                     call.argument<String>(Constants.FIRST_NAME)?.takeUnless(String::isBlank)
                         ?: return result.error("Invalid name", "Can't be null or empty", null)
                 val lastName = call.argument<String>(Constants.LAST_NAME) ?: ""
                 val trueProfile = TrueProfile.Builder(firstName, lastName).build()
-                TcSdk.getInstance().verifyMissedCall(
-                    trueProfile,
-                    verificationCallback
-                )
+                instance.verifyMissedCall(trueProfile, verificationCallback)
+                result.success(null)
             }
 
             else -> {
@@ -271,148 +346,116 @@ public class TruecallerSdkPlugin : FlutterPlugin, MethodCallHandler, EventChanne
 
     private val oAuthCallback: TcOAuthCallback = object : TcOAuthCallback {
         override fun onSuccess(tcOAuthData: TcOAuthData) {
-            eventSink?.success(
-                mapOf(
-                    Constants.RESULT to Constants.SUCCESS,
-                    Constants.DATA to gson.toJson(tcOAuthData)
+            mainHandler.post {
+                eventSink?.success(
+                    mapOf(
+                        Constants.RESULT to Constants.SUCCESS,
+                        Constants.DATA to gson.toJson(tcOAuthData)
+                    )
                 )
-            )
+            }
         }
 
         override fun onFailure(tcOAuthError: TcOAuthError) {
-            eventSink?.success(
-                mapOf(
-                    Constants.RESULT to Constants.FAILURE,
-                    Constants.DATA to gson.toJson(tcOAuthError)
+            mainHandler.post {
+                eventSink?.success(
+                    mapOf(
+                        Constants.RESULT to Constants.FAILURE,
+                        Constants.DATA to gson.toJson(tcOAuthError)
+                    )
                 )
-            )
+            }
         }
 
         override fun onVerificationRequired(tcOAuthError: TcOAuthError?) {
-            eventSink?.success(
-                mapOf(
-                    Constants.RESULT to Constants.VERIFICATION,
-                    Constants.DATA to gson.toJson(tcOAuthError)
+            mainHandler.post {
+                eventSink?.success(
+                    mapOf(
+                        Constants.RESULT to Constants.VERIFICATION,
+                        Constants.DATA to gson.toJson(tcOAuthError)
+                    )
                 )
-            )
+            }
         }
     }
 
     private val verificationCallback: VerificationCallback = object : VerificationCallback {
         override fun onRequestSuccess(requestCode: Int, bundle: VerificationDataBundle?) {
-            when (requestCode) {
-                VerificationCallback.TYPE_MISSED_CALL_INITIATED -> {
-                    eventSink?.success(
-                        mapOf(
-                            Constants.RESULT to Constants.MISSED_CALL_INITIATED,
-                            Constants.DATA to gson.toJson(
-                                CallbackData(
-                                    ttl = bundle?.getString(VerificationDataBundle.KEY_TTL),
-                                    requestNonce = bundle?.getString(VerificationDataBundle.KEY_REQUEST_NONCE)
-                                )
-                            )
+            val payload: Map<String, String> = when (requestCode) {
+                VerificationCallback.TYPE_MISSED_CALL_INITIATED -> mapOf(
+                    Constants.RESULT to Constants.MISSED_CALL_INITIATED,
+                    Constants.DATA to gson.toJson(
+                        CallbackData(
+                            ttl = bundle?.getString(VerificationDataBundle.KEY_TTL),
+                            requestNonce = bundle?.getString(VerificationDataBundle.KEY_REQUEST_NONCE)
                         )
                     )
-                }
+                )
 
-                VerificationCallback.TYPE_MISSED_CALL_RECEIVED -> {
-                    eventSink?.success(
-                        mapOf(
-                            Constants.RESULT to Constants.MISSED_CALL_RECEIVED
-                        )
-                    )
-                }
+                VerificationCallback.TYPE_MISSED_CALL_RECEIVED -> mapOf(
+                    Constants.RESULT to Constants.MISSED_CALL_RECEIVED
+                )
 
-                VerificationCallback.TYPE_OTP_INITIATED -> {
-                    eventSink?.success(
-                        mapOf(
-                            Constants.RESULT to Constants.OTP_INITIATED,
-                            Constants.DATA to gson.toJson(
-                                CallbackData(
-                                    ttl = bundle?.getString(VerificationDataBundle.KEY_TTL),
-                                    requestNonce = bundle?.getString(VerificationDataBundle.KEY_REQUEST_NONCE)
-                                )
-                            )
+                VerificationCallback.TYPE_OTP_INITIATED -> mapOf(
+                    Constants.RESULT to Constants.OTP_INITIATED,
+                    Constants.DATA to gson.toJson(
+                        CallbackData(
+                            ttl = bundle?.getString(VerificationDataBundle.KEY_TTL),
+                            requestNonce = bundle?.getString(VerificationDataBundle.KEY_REQUEST_NONCE)
                         )
                     )
-                }
+                )
 
-                VerificationCallback.TYPE_OTP_RECEIVED -> {
-                    eventSink?.success(
-                        mapOf(
-                            Constants.RESULT to Constants.OTP_RECEIVED,
-                            Constants.DATA to gson.toJson(
-                                CallbackData(
-                                    otp = bundle?.getString(VerificationDataBundle.KEY_OTP)
-                                )
-                            )
-                        )
+                VerificationCallback.TYPE_OTP_RECEIVED -> mapOf(
+                    Constants.RESULT to Constants.OTP_RECEIVED,
+                    Constants.DATA to gson.toJson(
+                        CallbackData(otp = bundle?.getString(VerificationDataBundle.KEY_OTP))
                     )
-                }
+                )
 
-                VerificationCallback.TYPE_IM_OTP_INITIATED -> {
-                    eventSink?.success(
-                        mapOf(
-                            Constants.RESULT to Constants.IM_OTP_INITIATED,
-                            Constants.DATA to gson.toJson(
-                                CallbackData(
-                                    ttl = bundle?.getString(VerificationDataBundle.KEY_TTL),
-                                    requestNonce = bundle?.getString(VerificationDataBundle.KEY_REQUEST_NONCE)
-                                )
-                            )
+                VerificationCallback.TYPE_IM_OTP_INITIATED -> mapOf(
+                    Constants.RESULT to Constants.IM_OTP_INITIATED,
+                    Constants.DATA to gson.toJson(
+                        CallbackData(
+                            ttl = bundle?.getString(VerificationDataBundle.KEY_TTL),
+                            requestNonce = bundle?.getString(VerificationDataBundle.KEY_REQUEST_NONCE)
                         )
                     )
-                }
+                )
 
-                VerificationCallback.TYPE_IM_OTP_RECEIVED -> {
-                    eventSink?.success(
-                        mapOf(
-                            Constants.RESULT to Constants.IM_OTP_RECEIVED,
-                            Constants.DATA to gson.toJson(
-                                CallbackData(
-                                    otp = bundle?.getString(VerificationDataBundle.KEY_OTP)
-                                )
-                            )
-                        )
+                VerificationCallback.TYPE_IM_OTP_RECEIVED -> mapOf(
+                    Constants.RESULT to Constants.IM_OTP_RECEIVED,
+                    Constants.DATA to gson.toJson(
+                        CallbackData(otp = bundle?.getString(VerificationDataBundle.KEY_OTP))
                     )
-                }
+                )
 
-                VerificationCallback.TYPE_PROFILE_VERIFIED_BEFORE -> {
-                    eventSink?.success(
-                        mapOf(
-                            Constants.RESULT to Constants.VERIFIED_BEFORE,
-                            Constants.DATA to gson.toJson(
-                                CallbackData(
-                                    profile = gson.toJson(bundle?.profile)
-                                )
-                            )
-                        )
+                VerificationCallback.TYPE_PROFILE_VERIFIED_BEFORE -> mapOf(
+                    Constants.RESULT to Constants.VERIFIED_BEFORE,
+                    Constants.DATA to gson.toJson(
+                        CallbackData(profile = gson.toJson(bundle?.profile))
                     )
-                }
+                )
 
-                else -> {
-                    eventSink?.success(
-                        mapOf(
-                            Constants.RESULT to Constants.VERIFICATION_COMPLETE,
-                            Constants.DATA to gson.toJson(
-                                CallbackData(
-                                    accessToken = bundle?.getString(VerificationDataBundle.KEY_ACCESS_TOKEN),
-                                    requestNonce = bundle?.getString(VerificationDataBundle.KEY_REQUEST_NONCE)
-                                )
-                            )
+                else -> mapOf(
+                    Constants.RESULT to Constants.VERIFICATION_COMPLETE,
+                    Constants.DATA to gson.toJson(
+                        CallbackData(
+                            accessToken = bundle?.getString(VerificationDataBundle.KEY_ACCESS_TOKEN),
+                            requestNonce = bundle?.getString(VerificationDataBundle.KEY_REQUEST_NONCE)
                         )
                     )
-                }
+                )
             }
+            mainHandler.post { eventSink?.success(payload) }
         }
 
         override fun onRequestFailure(callbackType: Int, trueException: TrueException) {
-            eventSink?.success(
-                mapOf(
-                    Constants.RESULT to Constants.EXCEPTION,
-                    Constants.DATA to gson.toJson(trueException)
-                )
+            val payload = mapOf(
+                Constants.RESULT to Constants.EXCEPTION,
+                Constants.DATA to gson.toJson(trueException)
             )
+            mainHandler.post { eventSink?.success(payload) }
         }
     }
 
@@ -432,14 +475,24 @@ public class TruecallerSdkPlugin : FlutterPlugin, MethodCallHandler, EventChanne
         if (binding.activity is FragmentActivity) {
             this.binding = binding
             this.activity = binding.activity as FragmentActivity
-            binding.addActivityResultListener(this)
 
             activity?.let {
                 launcher = it.registerForActivityResult(
                     ActivityResultContracts.StartActivityForResult()
                 ) { result ->
-                    TcSdk.getInstance()
-                        .onActivityResultObtained(it, result.resultCode, result.data)
+                    // TcSdk.getInstance() throws RuntimeException (not null) if init() was
+                    // never called. This can happen when Android delivers a pending activity
+                    // result during onStart before Flutter has called initializeSDK — e.g.
+                    // after a process restart or cold launch following an OAuth redirect.
+                    try {
+                        TcSdk.getInstance()
+                            ?.onActivityResultObtained(it, result.resultCode, result.data)
+                    } catch (e: RuntimeException) {
+                        android.util.Log.w(
+                            TAG,
+                            "Activity result received before TcSdk was initialized — ignoring. ${e.message}"
+                        )
+                    }
                 }
             }
         } else {
@@ -455,22 +508,21 @@ public class TruecallerSdkPlugin : FlutterPlugin, MethodCallHandler, EventChanne
         onAttachedToActivity(binding)
     }
 
-    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean {
-        return false
-    }
-
     override fun onDetachedFromActivity() {
         cleanUp()
     }
 
     override fun onDetachedFromActivityForConfigChanges() {
-        cleanUp()
+        // Do not call cleanUp() here — that would destroy the SDK on every rotation.
+        // The activity is being recreated; onReattachedToActivityForConfigChanges will follow.
+        launcher = null
+        binding = null
+        activity = null
     }
 
     private fun cleanUp() {
         TcSdk.clear()
         launcher = null
-        binding?.removeActivityResultListener(this)
         binding = null
         activity = null
         methodChannel?.setMethodCallHandler(null)
